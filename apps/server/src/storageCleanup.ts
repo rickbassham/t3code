@@ -1583,6 +1583,8 @@ const make = Effect.gen(function* () {
                 key === worktreeKey ? Effect.succeed(false) : occupies(guardedPaths, key),
               ).pipe(Effect.map((nested) => nested.length));
         if (!exists) return;
+        if (group.some((member) => member.archivedAt === null && member.deletedAt === null))
+          return keep("referenced by a resumable thread");
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
         const elsewhere = yield* threadsElsewhereInFolder(liveKeys);
         if (elsewhere > 0 || (members.length > 1 && worktreeOwner(members) === undefined))
@@ -1688,6 +1690,8 @@ const make = Effect.gen(function* () {
           const latestKeys = yield* Effect.forEach(latestGroup, (shell) =>
             shell.worktreePath === null ? Effect.succeed(null) : canonical(shell.worktreePath),
           );
+          if (latestGroup.some((shell) => shell.archivedAt === null && shell.deletedAt === null))
+            return "referenced by a resumable thread";
           const latestOwner = worktreeOwner(deleted ? [thread, ...latestGroup] : latestGroup);
           if (
             latestGroup.length !== group.length ||
