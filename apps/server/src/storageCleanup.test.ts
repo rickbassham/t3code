@@ -29,6 +29,7 @@ import * as StorageCleanup from "./storageCleanup.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
+import * as WorktreeProtection from "./workspace/WorktreeProtection.ts";
 import { approveLayoutCommands, layerTaskFoldersWithGit } from "./workspace/TaskFolders.testkit.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
@@ -107,7 +108,8 @@ function shell(overrides: Partial<OrchestrationV2ThreadShell> = {}): Orchestrati
     latestUserMessageAt: null,
     createdAt: at(-30 * DAY_MS),
     updatedAt: at(-10 * DAY_MS),
-    archivedAt: null,
+    // Cleanup keeps worktrees of unarchived threads, so fixtures are archived by default.
+    archivedAt: at(-DAY_MS),
     settledOverride: null,
     settledAt: null,
     snoozedUntil: null,
@@ -234,6 +236,7 @@ describe("V2 storage cleanup eligibility", () => {
         storageCleanupThreadIdle(
           {
             ...candidateWithStatus("failed"),
+            archivedAt: null,
             latestRunId: runId,
             lastErrorClass: "usage_limit",
             usageLimitResetAt: resetAt,
@@ -371,6 +374,12 @@ const cleanupFixture = (
     let events: Stream.Stream<OrchestrationV2DomainEvent> = Stream.empty;
     const activated = yield* Deferred.make<void>();
     const context = yield* Layer.build(StorageCleanup.layer).pipe(
+      // No worktree is locked in these tests.
+      Effect.provideService(WorktreeProtection.WorktreeProtection, {
+        reconcile: () => Effect.void,
+        assertRemovable: () => Effect.void,
+        withoutLock: (_input, effect) => effect,
+      }),
       Effect.provideService(GitVcsDriver.GitVcsDriver, {
         ...git,
         execute: (input) =>
@@ -2462,6 +2471,29 @@ describe("deleted thread worktrees", () => {
     }).pipe(Effect.provide(cleanupTestLayer)),
   );
 
+  it.effect("keeps an idle worktree while an unarchived thread still uses it", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const fixture = yield* cleanupFixture({
+        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        worktreeAfterDays: 4,
+      });
+      const thread = shell({
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        archivedAt: null,
+      });
+      fixture.setThreads([thread]);
+      const report = yield* fixture.service.runNow;
+      expect(report.entries[0]).toMatchObject({
+        threadId: thread.id,
+        outcome: "kept",
+        reason: "Referenced by a resumable thread",
+      });
+      expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+    }).pipe(Effect.provide(cleanupTestLayer), Effect.scoped),
+  );
+
   // Releases one stopped-session event after the startup sweep and returns the snapshot reads it caused.
   const stopSessionAfterStartupSweep = (
     fixture: Effect.Success<ReturnType<typeof cleanupFixture>>,
@@ -3554,6 +3586,7 @@ describe("storage cleanup reports and local file policies", () => {
           latestRunStartedAt: minutesAgo(40),
           latestRunCompletedAt: minutesAgo(20),
           updatedAt: minutesAgo(20),
+          archivedAt: null,
         });
         setThreads([thread]);
 
@@ -3561,7 +3594,15 @@ describe("storage cleanup reports and local file policies", () => {
         expect(report.entries[0]).toMatchObject({ outcome: "kept" });
         expect(yield* fs.exists(worktree)).toBe(true);
 
-        setThreads([{ ...thread, settledAt: minutesAgo(10), updatedAt: minutesAgo(10) }]);
+        // Deploy-only: an unarchived thread keeps its worktree, so the settled thread is archived.
+        setThreads([
+          {
+            ...thread,
+            archivedAt: minutesAgo(10),
+            settledAt: minutesAgo(10),
+            updatedAt: minutesAgo(10),
+          },
+        ]);
         const settled = yield* service.runNow;
         expect(settled.entries[0]).toMatchObject({
           outcome: "removed",

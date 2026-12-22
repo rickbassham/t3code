@@ -72,6 +72,7 @@ import {
 } from "./vcs/worktreeRemoval.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
+import * as WorktreeProtection from "./workspace/WorktreeProtection.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { isNetworkPath, isWslSharePath } from "@t3tools/shared/path";
@@ -360,6 +361,7 @@ const make = Effect.gen(function* () {
   const reconcileBranch = yield* WorktreeBranchSync.makeReconcile;
   const terminals = yield* TerminalManager.TerminalManager;
   const pendingSettleScripts = yield* PendingSettleScripts.PendingSettleScripts;
+  const protection = yield* WorktreeProtection.WorktreeProtection;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const taskFolders = yield* TaskFolders.TaskFolders;
@@ -1815,6 +1817,8 @@ const make = Effect.gen(function* () {
             key === worktreeKey ? Effect.succeed(false) : occupies(guardedPaths, key),
           ).pipe(Effect.map((nested) => nested.length));
         if (!exists) return;
+        if (group.some((member) => member.archivedAt === null && member.deletedAt === null))
+          return keep("referenced by a resumable thread");
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
         const elsewhere = yield* threadsElsewhereInFolder(liveKeys);
         if (elsewhere > 0 || (members.length > 1 && worktreeOwner(members) === undefined))
@@ -1935,6 +1939,8 @@ const make = Effect.gen(function* () {
             const latestKeys = yield* Effect.forEach(latestGroup, (shell) =>
               shell.worktreePath === null ? Effect.succeed(null) : canonical(shell.worktreePath),
             );
+            if (latestGroup.some((shell) => shell.archivedAt === null && shell.deletedAt === null))
+              return "referenced by a resumable thread";
             const latestOwner = worktreeOwner(deleted ? [thread, ...latestGroup] : latestGroup);
             if (
               latestGroup.length !== group.length ||
@@ -2439,16 +2445,19 @@ const make = Effect.gen(function* () {
             }
             const repository = yield* worktreeRepository(worktreePath);
             const adminDir = yield* worktreeAdminDir(worktreePath);
-            yield* removeLinkedWorktree({
-              operation: "StorageCleanup.cleanupGit",
-              cwd: repository,
-              worktreePath,
-              // Git requires force for submodules; recursive checks above cannot make removal atomic.
-              force: submodules.force,
-              allowUntracked: settings.worktreeKeepWhen === "tracked-changes",
-              execute: git.execute,
-              run: cleanupGit,
-            }).pipe(Effect.tapError(() => noteLeftover(adminDir, entry)));
+            yield* protection.withoutLock(
+              { cwd: repository, path: worktreePath },
+              removeLinkedWorktree({
+                operation: "StorageCleanup.cleanupGit",
+                cwd: repository,
+                worktreePath,
+                // Git requires force for submodules; recursive checks above cannot make removal atomic.
+                force: submodules.force,
+                allowUntracked: settings.worktreeKeepWhen === "tracked-changes",
+                execute: git.execute,
+                run: cleanupGit,
+              }).pipe(Effect.tapError(() => noteLeftover(adminDir, entry))),
+            );
             entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });
             yield* gitManager.invalidateStatus(project.workspaceRoot);
             // Preserve branch/path so ProviderTurnStartService can recreate the checkout on resume.

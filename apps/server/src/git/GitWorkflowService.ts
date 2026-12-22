@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import {
   GitManagerError,
   GitCommandError,
+  type ThreadId,
   type VcsSwitchRefInput,
   type VcsSwitchRefResult,
   type VcsCreateRefInput,
@@ -34,6 +35,7 @@ import * as GitManager from "./GitManager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import { withGitActionLease, withGitCheckoutLease } from "../workspace/workspaceLease.ts";
+import * as WorktreeProtection from "../workspace/WorktreeProtection.ts";
 
 export class GitWorkflowService extends Context.Service<
   GitWorkflowService,
@@ -146,7 +148,11 @@ export class GitWorkflowService extends Context.Service<
       cwd: string,
       remoteName: string,
     ) => Effect.Effect<string | null, GitCommandError>;
-    readonly removeWorktree: GitVcsDriver.GitVcsDriver["Service"]["removeWorktree"];
+    /** Fails when an unarchived thread other than `exceptThreadId` uses the worktree. */
+    readonly removeWorktree: (
+      input: Parameters<GitVcsDriver.GitVcsDriver["Service"]["removeWorktree"]>[0],
+      options?: { readonly exceptThreadId?: ThreadId },
+    ) => Effect.Effect<void, GitCommandError>;
     readonly pruneWorktrees: (input: {
       readonly cwd: string;
     }) => Effect.Effect<void, GitCommandError>;
@@ -224,6 +230,7 @@ type GitWorkflowManager = Pick<
 
 const makeWithGitManager = Effect.fn("GitWorkflowService.makeWithGitManager")(function* (
   gitManager: GitWorkflowManager,
+  protection: WorktreeProtection.WorktreeProtection["Service"],
 ) {
   const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
   const git = yield* GitVcsDriver.GitVcsDriver;
@@ -255,6 +262,16 @@ const makeWithGitManager = Effect.fn("GitWorkflowService.makeWithGitManager")(fu
     );
     return handle;
   });
+
+  // Lock upkeep must not fail the Git command it runs beside.
+  const reconcileLocks = (cwd: string) =>
+    protection
+      .reconcile(cwd)
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to reconcile worktree locks", { cwd, cause }),
+        ),
+      );
 
   const ensureGitCommand = Effect.fn("GitWorkflowService.ensureGitCommand")(function* (
     operation: string,
@@ -528,6 +545,8 @@ const makeWithGitManager = Effect.fn("GitWorkflowService.makeWithGitManager")(fu
     createWorktree: Effect.fn("GitWorkflowService.createWorktree")(function (input, options) {
       return ensureGitCommand("GitWorkflowService.createWorktree", input.cwd).pipe(
         Effect.andThen(gitManager.createWorktree(input, options)),
+        // A recreated worktree is already in use by its thread, and no thread event follows.
+        Effect.tap(() => reconcileLocks(input.cwd)),
       );
     }),
     updateWorktreeSubmodules: Effect.fn("GitWorkflowService.updateWorktreeSubmodules")(
@@ -600,9 +619,15 @@ const makeWithGitManager = Effect.fn("GitWorkflowService.makeWithGitManager")(fu
       },
     ),
     // A bare project has no work tree to resolve; the driver checks the worktree belongs to `cwd`.
-    removeWorktree: git.removeWorktree,
+    removeWorktree: Effect.fn("GitWorkflowService.removeWorktree")(function (input, options) {
+      return protection
+        .assertRemovable({ ...input, exceptThreadId: options?.exceptThreadId })
+        .pipe(Effect.andThen(protection.withoutLock(input, git.removeWorktree(input))));
+    }),
     pruneWorktrees: Effect.fn("GitWorkflowService.pruneWorktrees")(function (input) {
       return ensureGitCommand("GitWorkflowService.pruneWorktrees", input.cwd).pipe(
+        // Git keeps a locked worktree whose folder is gone, so release T3's locks on those first.
+        Effect.andThen(reconcileLocks(input.cwd)),
         Effect.andThen(git.pruneWorktrees(input)),
       );
     }),
@@ -635,24 +660,41 @@ const makeWithGitManager = Effect.fn("GitWorkflowService.makeWithGitManager")(fu
   });
 });
 
+// For layers with no thread store: nothing is locked and every removal is allowed.
+const unprotected: WorktreeProtection.WorktreeProtection["Service"] = {
+  reconcile: () => Effect.void,
+  assertRemovable: () => Effect.void,
+  withoutLock: (_input, effect) => effect,
+};
+
 /** @public */
 export const make = Effect.gen(function* () {
   const gitManager = yield* GitManager.GitManager;
-  return yield* makeWithGitManager(gitManager);
+  return yield* makeWithGitManager(gitManager, unprotected);
 });
 
 export const layer = Layer.effect(GitWorkflowService, make);
+
+/** The server's layer: worktrees that unarchived threads use are locked and cannot be removed. */
+export const layerProtected = Layer.effect(
+  GitWorkflowService,
+  Effect.gen(function* () {
+    const gitManager = yield* GitManager.GitManager;
+    return yield* makeWithGitManager(gitManager, yield* WorktreeProtection.WorktreeProtection);
+  }),
+);
 
 /**
  * Git-only workflow layer backed directly by `GitVcsDriver` without requiring `GitManager`
  * (pull-request / stacked-action operations fail if called).
  */
-export const layerGitOnly = Layer.effect(
-  GitWorkflowService,
-  Effect.gen(function* () {
-    const git = yield* GitVcsDriver.GitVcsDriver;
-    const unsupported = (op: string) => Effect.die(`GitWorkflowService.layerGitOnly: ${op}`);
-    return yield* makeWithGitManager({
+const makeGitOnly = Effect.fn("GitWorkflowService.makeGitOnly")(function* (
+  protection: WorktreeProtection.WorktreeProtection["Service"],
+) {
+  const git = yield* GitVcsDriver.GitVcsDriver;
+  const unsupported = (op: string) => Effect.die(`GitWorkflowService.layerGitOnly: ${op}`);
+  return yield* makeWithGitManager(
+    {
       status: () => unsupported("status"),
       localStatus: () => unsupported("localStatus"),
       remoteStatus: () => unsupported("remoteStatus"),
@@ -664,6 +706,15 @@ export const layerGitOnly = Layer.effect(
       runStackedAction: () => unsupported("runStackedAction"),
       createWorktree: (input, options) => git.createWorktree(input, options),
       updateWorktreeSubmodules: (input) => git.updateWorktreeSubmodules(input.worktreePath),
-    });
-  }),
+    },
+    protection,
+  );
+});
+
+export const layerGitOnly = Layer.effect(GitWorkflowService, makeGitOnly(unprotected));
+
+/** `layerGitOnly` with worktree protection, for tests of the protected paths. */
+export const layerGitOnlyProtected = Layer.effect(
+  GitWorkflowService,
+  Effect.flatMap(WorktreeProtection.WorktreeProtection, makeGitOnly),
 );
